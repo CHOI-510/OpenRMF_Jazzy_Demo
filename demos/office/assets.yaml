@@ -1,0 +1,26 @@
+fuel:
+  author: OpenRobotics
+  license: CC-BY-4.0
+  models:
+    - AdjTable
+    - BigCubicle
+    - CoffeeTable
+    - Coke
+    - ConfTable
+    - Drawer
+    - Fridge
+    - MetalCabinet
+    - MetalCabinetYellow
+    - MiR100
+    - OfficeChairBlack
+    - OfficeChairBlue
+    - OfficeChairGrey
+    - RecTable
+    - SmallCubicle
+    - SquareShelf
+    - TrashBin
+    - WhiteCabinet
+bundled:
+  - TeleportDispenser
+  - TeleportIngestor
+  - TinyRobot

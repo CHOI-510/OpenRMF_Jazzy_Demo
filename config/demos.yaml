@@ -1,0 +1,21 @@
+office:
+  launch: office.launch.xml
+  setup: supported
+clinic:
+  launch: clinic.launch.xml
+  setup: manual
+hotel:
+  launch: hotel.launch.xml
+  setup: manual
+airport:
+  launch: airport_terminal.launch.xml
+  setup: manual
+campus:
+  launch: campus.launch.xml
+  setup: manual
+battle-royale:
+  launch: battle_royale.launch.xml
+  setup: manual
+triple-h:
+  launch: triple_H.launch.xml
+  setup: manual

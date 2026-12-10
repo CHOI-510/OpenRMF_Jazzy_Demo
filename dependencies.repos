@@ -1,0 +1,5 @@
+repositories:
+  rmf_demos:
+    type: git
+    url: https://github.com/open-rmf/rmf_demos.git
+    version: 3aefa06e85a76bd0524de7bcefa446dcefa0e102

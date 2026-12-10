@@ -1,0 +1,5 @@
+ubuntu: '24.04'
+ros_distro: jazzy
+gazebo_family: harmonic
+gz_sim_major: 8
+rmf_demos_tag: 2.3.0

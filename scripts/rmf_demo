@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+workspace=${RMF_WORKSPACE:-"$root/.workspace"}
+underlay=/opt/ros/jazzy
+action=${0##*/}
+action=${action%.sh}
+if [[ $action == rmf_demo ]]; then
+  action=${1:---help}
+  if (($#)); then shift; fi
+fi
+export PYTHONDONTWRITEBYTECODE=1
+
+usage() {
+  cat <<'HELP'
+Usage: scripts/rmf_demo COMMAND [options]
+Commands: check_environment, install_dependencies, fetch_sources, download_assets,
+          verify_assets, build, setup, run_demo, dispatch_task, validate
+Shared:   --workspace PATH (or RMF_WORKSPACE; default .workspace)
+setup/install_dependencies: --install-apt (opt in to sudo and APT)
+run_demo [office|clinic|hotel|airport|campus|battle-royale|triple-h]:
+          --headless --domain ID --server-uri URI --show-args --overlay PATH
+dispatch_task office patrol|delivery: --rounds N --domain ID --overlay PATH
+validate [office]: --domain ID --overlay PATH --log-dir PATH --task-timeout SECONDS
+verify_assets: --installed
+HELP
+}
+
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+stage() { printf '\n== %s ==\n' "$*"; }
+need_value() { (($# >= 2)) && [[ -n $2 && $2 != --* ]] || fail "Missing value for $1"; }
+
+install_apt=false
+headless=false
+show_args=false
+installed=false
+domain=${RMF_ROS_DOMAIN_ID:-68}
+rounds=1
+task_timeout=180
+server_uri=
+overlay=
+log_dir=
+positionals=()
+while (($#)); do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --workspace|--domain|--server-uri|--rounds|--overlay|--log-dir|--task-timeout)
+      need_value "$@"
+      case $1 in
+        --workspace) workspace=$2 ;;
+        --domain) domain=$2 ;;
+        --server-uri) server_uri=$2 ;;
+        --rounds) rounds=$2 ;;
+        --overlay) overlay=$2 ;;
+        --log-dir) log_dir=$2 ;;
+        --task-timeout) task_timeout=$2 ;;
+      esac
+      shift ;;
+    --install-apt) install_apt=true ;;
+    --headless) headless=true ;;
+    --show-args) show_args=true ;;
+    --installed) installed=true ;;
+    --*) fail "Unknown option: $1" ;;
+    *) positionals+=("$1") ;;
+  esac
+  shift
+done
+case $action in
+  --help|-h) usage; exit 0 ;;
+  check_environment|install_dependencies|fetch_sources|download_assets|verify_assets|build|setup|run_demo|dispatch_task|validate) ;;
+  *) fail "Unknown command: $action" ;;
+esac
+
+workspace=$(realpath -m -- "$workspace")
+source_dir="$workspace/src/rmf_demos"
+output="$workspace/.openrmf-demo"
+overlay=${overlay:-"$output/install"}
+export ROS_LOG_DIR=${ROS_LOG_DIR:-"$output/ros-logs"}
+manifest="$root/demos/office/assets.yaml"
+source_models="$source_dir/rmf_demos_assets/models"
+demo=${positionals[0]:-office}
+task=${positionals[1]:-}
+case $action in
+  dispatch_task) [[ ${#positionals[@]} == 2 ]] || fail 'Expected demo and task' ;;
+  run_demo|validate) [[ ${#positionals[@]} -le 1 ]] || fail 'Expected one demo name' ;;
+  *) [[ ${#positionals[@]} == 0 ]] || fail 'Unexpected positional argument' ;;
+esac
+
+python_dependencies=(
+  python3-fastapi python3-flask-socketio python3-numpy python3-pydantic
+  python3-pyproj python3-requests python3-uvicorn python3-wsproto python3-yaml
+)
+packages=(curl git ros-dev-tools python3-vcstool ros-jazzy-rmf-dev ros-jazzy-ros-gz "${python_dependencies[@]}")
+
+platform() {
+  [[ -r /etc/os-release ]] || fail 'Cannot read /etc/os-release'
+  source /etc/os-release
+  [[ $ID == ubuntu && $VERSION_ID == 24.04 ]] || fail 'Ubuntu 24.04 is required'
+  [[ -r "$underlay/setup.bash" ]] ||
+    fail 'Install ROS 2 Jazzy first: https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html'
+  [[ ${ROS_DISTRO:-jazzy} == jazzy ]] || fail 'Use a fresh shell without another ROS distribution'
+  source "$underlay/setup.bash"
+}
+
+check_environment() {
+  stage 'Checking Jazzy and Office dependencies'
+  for command in git vcs colcon rosdep gz ros2; do
+    command -v "$command" >/dev/null || fail "Missing command: $command"
+  done
+  /usr/bin/python3 -c 'import fastapi, uvicorn, socketio, numpy, pydantic, pyproj, requests, yaml, wsproto, rmf_adapter.easy_full_control'
+  local version
+  version=$(gz sim --versions)
+  grep -Eq '^8\.' <<< "$version" || fail "Expected Gazebo Harmonic (gz-sim 8), found: $version"
+  ros2 pkg prefix ros_gz_bridge >/dev/null
+  printf 'PASS: Ubuntu %s, ROS %s, gz-sim %s and system Python imports\n' "$VERSION_ID" "$ROS_DISTRO" "$version"
+  dpkg-query -W -f='${Package} ${Version}\n' ros-jazzy-rmf-dev ros-jazzy-ros-gz-bridge "${python_dependencies[@]}"
+}
+
+install_dependencies() {
+  stage 'Checking APT packages'
+  local package missing=()
+  for package in "${packages[@]}"; do
+    if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) != installed ]]; then
+      missing+=("$package")
+    fi
+  done
+  if (("${#missing[@]}")); then
+    printf 'Required packages: %s\n' "${missing[*]}"
+    "$install_apt" || fail 'Review the list and rerun with --install-apt to authorize APT'
+    sudo apt-get install -- "${missing[@]}"
+  fi
+  check_environment
+  if [[ ! -e /etc/ros/rosdep/sources.list.d/20-default.list ]]; then
+    "$install_apt" || fail 'Initialize rosdep once using sudo rosdep init, or pass --install-apt'
+    sudo rosdep init
+  fi
+  if [[ ! -s "${ROS_HOME:-$HOME/.ros}/rosdep/sources.cache/index" ]]; then
+    if "$install_apt"; then rosdep update; else fail 'Populate the user cache with rosdep update'; fi
+  fi
+}
+
+verify_source() {
+  local expected actual
+  expected=$(/usr/bin/python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["repositories"]["rmf_demos"]["version"])' "$root/dependencies.repos")
+  actual=$(git -C "$source_dir" rev-parse --verify HEAD)
+  [[ $actual == "$expected" ]] || fail "Expected rmf_demos $expected, found $actual in $source_dir"
+  [[ -z $(git -C "$source_dir" status --porcelain --untracked-files=normal) ]] ||
+    fail "Local changes in $source_dir; preserve and review them before using this source"
+  printf 'PASS: rmf_demos %s\n' "$actual"
+}
+
+fetch_sources() {
+  stage 'Resolving pinned demo source'
+  if [[ ! -e "$source_dir" ]]; then
+    command -v vcs >/dev/null || fail 'Install python3-vcstool'
+    mkdir -p -- "$workspace/src"
+    vcs import "$workspace/src" --input "$root/dependencies.repos"
+  fi
+  [[ -e "$source_dir/.git" ]] || fail "Expected a Git checkout in $source_dir"
+  verify_source
+}
+
+check_rosdep() {
+  local mode=${1:-check}
+  if rosdep check --from-paths "$source_dir" --ignore-src --rosdistro jazzy --skip-keys python3-paho-mqtt; then
+    return 0
+  fi
+  [[ $mode == install && $install_apt == true ]] ||
+    fail 'Resolve missing rosdep keys, or run setup with --install-apt'
+  if ! rosdep db --rosdistro jazzy >/dev/null 2>&1; then rosdep update; fi
+  rosdep install --from-paths "$source_dir" --ignore-src --rosdistro jazzy --skip-keys python3-paho-mqtt
+}
+
+audit_assets() {
+  /usr/bin/python3 "$root/scripts/verify_assets.py" --manifest "$manifest" "$@"
+}
+
+use_overlay() {
+  [[ -r "$overlay/local_setup.bash" ]] || fail "Build the demo first; missing $overlay/local_setup.bash"
+  source "$overlay/local_setup.bash"
+  mkdir -p -- "$ROS_LOG_DIR"
+}
+
+download_assets() {
+  stage 'Acquiring Office Fuel assets'
+  verify_source
+  if audit_assets --bundled "$source_models"; then
+    return 0
+  fi
+  command -v curl >/dev/null || fail 'Install curl for the Fuel connectivity check'
+  curl -fsS --connect-timeout 10 --max-time 20 \
+    'https://fuel.gazebosim.org/1.0/models?page=1&per_page=1' -o /dev/null ||
+    fail 'Gazebo Fuel catalogue is unreachable from this terminal'
+  ros2 run rmf_building_map_tools building_map_model_downloader \
+    "$source_dir/rmf_demos_maps/maps/office/office.building.yaml" -i "$source_models" \
+    -e "$HOME/.gazebo/models"
+  audit_assets --bundled "$source_models"
+}
+
+verify_assets() {
+  if "$installed"; then
+    use_overlay
+    local maps assets
+    maps=$(ros2 pkg prefix --share rmf_demos_maps)
+    assets=$(ros2 pkg prefix --share rmf_demos_assets)
+    audit_assets --bundled "$assets/models" --world "$maps/maps/office/office.world"
+  else
+    verify_source
+    audit_assets --bundled "$source_models"
+  fi
+}
+
+build() {
+  stage 'Building the Office package closure'
+  verify_source
+  check_rosdep
+  audit_assets --bundled "$source_models"
+  cd -- "$workspace"
+  CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-4} \
+    colcon --log-base "$output/log" build --base-paths "$source_dir" \
+    --build-base "$output/build" --install-base "$output/install" \
+    --parallel-workers 2 --symlink-install --packages-up-to rmf_demos_gz rmf_demos_tasks \
+    --cmake-args -DNO_DOWNLOAD_MODELS=ON
+  overlay="$output/install"
+  installed=true
+  verify_assets
+  for package in rmf_demos rmf_demos_assets rmf_demos_gz rmf_demos_maps rmf_demos_tasks rmf_demos_fleet_adapter; do
+    ros2 pkg prefix "$package" >/dev/null
+  done
+}
+
+demo_launch() {
+  /usr/bin/python3 -c 'import sys,yaml; config=yaml.safe_load(open(sys.argv[1])); item=config.get(sys.argv[2]); sys.exit("Unsupported demo: "+sys.argv[2]) if item is None else print(item["launch"])' "$root/config/demos.yaml" "$demo"
+}
+
+runtime() {
+  [[ $domain =~ ^(0|[1-9][0-9]{0,2})$ && $domain -le 232 ]] || fail 'ROS domain must be 0–232'
+  export ROS_DOMAIN_ID=$domain
+  export ROS_AUTOMATIC_DISCOVERY_RANGE=${RMF_DISCOVERY_RANGE:-LOCALHOST}
+  export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+  export GZ_PARTITION=${RMF_GZ_PARTITION:-rmf-office-poc-$domain}
+  use_overlay
+}
+
+runtime_directory() {
+  mkdir -p -- "$output/runtime-$domain"
+  cd -- "$output/runtime-$domain"
+}
+
+platform
+case $action in
+  check_environment) check_environment ;;
+  install_dependencies) install_dependencies ;;
+  fetch_sources) fetch_sources ;;
+  download_assets) download_assets ;;
+  verify_assets) verify_assets ;;
+  build) build ;;
+  setup)
+    install_dependencies
+    fetch_sources
+    check_rosdep install
+    download_assets
+    build
+    printf '\nLaunch: %s/scripts/run_demo.sh office --headless --workspace %q\n' "$root" "$workspace"
+    ;;
+  run_demo)
+    runtime
+    launch=$(demo_launch)
+    if "$show_args"; then exec ros2 launch rmf_demos_gz "$launch" --show-args; fi
+    if [[ $demo == office ]]; then installed=true; verify_assets; fi
+    launch_args=("headless:=$headless")
+    if [[ -n $server_uri ]]; then launch_args+=("server_uri:=$server_uri"); fi
+    runtime_directory
+    exec ros2 launch rmf_demos_gz "$launch" "${launch_args[@]}"
+    ;;
+  dispatch_task)
+    [[ $demo == office ]] || fail 'Task presets are available for Office'
+    [[ $rounds =~ ^[1-9][0-9]*$ ]] || fail 'Rounds must be a positive integer'
+    runtime
+    case $task in
+      patrol) exec ros2 run rmf_demos_tasks dispatch_patrol -p coe lounge -n "$rounds" --use_sim_time ;;
+      delivery) exec ros2 run rmf_demos_tasks dispatch_delivery -p pantry -ph coke_dispenser -d hardware_2 -dh coke_ingestor --use_sim_time ;;
+      *) fail 'Choose patrol or delivery' ;;
+    esac
+    ;;
+  validate)
+    [[ $demo == office ]] || fail 'Automated validation is available for Office'
+    runtime
+    if [[ -z $log_dir ]]; then log_dir=$(mktemp -d "$output/validation.XXXXXX"); fi
+    log_dir=$(realpath -m -- "$log_dir")
+    runtime_directory
+    printf 'Validation evidence: %s\n' "$log_dir"
+    exec /usr/bin/python3 -u "$root/scripts/office_probe.py" --log-dir "$log_dir" --task-timeout "$task_timeout"
+    ;;
+esac

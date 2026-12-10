@@ -1,0 +1,16 @@
+name: Repository checks
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y python3-yaml ripgrep
+      - run: ./tests/test_repository.sh
