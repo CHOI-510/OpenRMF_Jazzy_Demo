@@ -3,3 +3,10 @@ ros_distro: jazzy
 gazebo_family: harmonic
 gz_sim_major: 8
 rmf_demos_tag: 2.3.0
+rmf_web:
+  ros_distro_tag: jazzy-nightly
+  api_image: ghcr.io/open-rmf/rmf-web/api-server
+  api_digest: sha256:0b8c2aaca9f24254e6cf7c0d665f62b568bc7f46fd95fb7b822cad1a2b4c31c2
+  dashboard_image: ghcr.io/open-rmf/rmf-web/demo-dashboard
+  dashboard_digest: sha256:10f403c9c9c79a88482edbc43deb937a98d368f97c14bad8e618e755086efbaa
+  image_created_utc: '2026-12-09'

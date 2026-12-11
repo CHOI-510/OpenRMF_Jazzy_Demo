@@ -1,0 +1,60 @@
+<?xml version='1.0' ?>
+<!--
+  Small pinned-version wrapper around the rmf_demos 2.3.0 Office launch.
+  It exposes the Fleet Manager config and trajectory WebSocket port so a
+  second isolated ROS domain can coexist without binding the same localhost
+  ports. Core node/arg values match the upstream Office/common/simulation
+  launches at the pinned commit.
+-->
+<launch>
+  <arg name="use_sim_time" default="true"/>
+  <arg name="headless" default="false"/>
+  <arg name="failover_mode" default="false"/>
+  <arg name="gazebo_version" default="8"/>
+  <arg name="fleet_config_file" default="$(find-pkg-share rmf_demos)/config/office/tinyRobot_config.yaml"/>
+  <arg name="server_uri" default=""/>
+  <arg name="trajectory_port" default="8006"/>
+
+  <node pkg="rmf_traffic_ros2" exec="rmf_traffic_schedule" output="both" name="rmf_traffic_schedule_primary">
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+  </node>
+  <node pkg="rmf_traffic_ros2" exec="rmf_traffic_blockade" output="both">
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+  </node>
+  <node pkg="rmf_building_map_tools" exec="building_map_server" args="$(find-pkg-share rmf_demos_maps)/office/office.building.yaml">
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+  </node>
+
+  <include file="$(find-pkg-share rmf_visualization)/visualization.launch.xml">
+    <arg name="use_sim_time" value="$(var use_sim_time)"/>
+    <arg name="map_name" value="L1"/>
+    <arg name="viz_config_file" value="$(find-pkg-share rmf_demos)/include/office/office.rviz"/>
+    <arg name="headless" value="$(var headless)"/>
+    <arg name="websocket_port" value="$(var trajectory_port)"/>
+  </include>
+
+  <node pkg="rmf_fleet_adapter" exec="door_supervisor">
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+  </node>
+  <node pkg="rmf_fleet_adapter" exec="lift_supervisor">
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+  </node>
+  <node pkg="rmf_task_ros2" exec="rmf_task_dispatcher" output="screen">
+    <param name="use_sim_time" value="$(var use_sim_time)"/>
+    <param name="bidding_time_window" value="2.0"/>
+    <param name="use_unique_hex_string_with_task_id" value="true"/>
+    <param name="server_uri" value="$(var server_uri)"/>
+  </node>
+
+  <include file="$(find-pkg-share rmf_demos_fleet_adapter)/launch/fleet_adapter.launch.xml">
+    <arg name="use_sim_time" value="$(var use_sim_time)"/>
+    <arg name="nav_graph_file" value="$(find-pkg-share rmf_demos_maps)/maps/office/nav_graphs/0.yaml"/>
+    <arg name="config_file" value="$(var fleet_config_file)"/>
+    <arg name="server_uri" value="$(var server_uri)"/>
+  </include>
+
+  <include file="$(find-pkg-share rmf_demos_gz)/simulation.launch.xml">
+    <arg name="map_name" value="office"/>
+    <arg name="gazebo_version" value="$(var gazebo_version)"/>
+  </include>
+</launch>

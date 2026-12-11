@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="any">
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <!--
+        Jazzy's rmw_cyclonedds_cpp build defaults this search limit to 32.
+        64 is a bounded increase for the Office launch plus Web API/CLI
+        participants, while retaining deterministic per-domain unicast ports.
+        Do not use ParticipantIndex=none: that disables unicast discovery.
+      -->
+      <MaxAutoParticipantIndex>64</MaxAutoParticipantIndex>
+    </Discovery>
+  </Domain>
+</CycloneDDS>

@@ -34,7 +34,7 @@ TERMINAL = {'completed', 'failed', 'canceled', 'killed'}
 
 
 @contextmanager
-def run_office(log_dir):
+def run_office(log_dir, fleet_config, trajectory_port):
     updates = queue.SimpleQueue()
 
     async def receive(scope, receive, send):
@@ -59,18 +59,38 @@ def run_office(log_dir):
         worker = threading.Thread(target=server.run, kwargs={'sockets': [listener]}, daemon=True)
         worker.start()
         with subprocess.Popen([
-            'ros2', 'launch', 'rmf_demos_gz', 'office.launch.xml', 'headless:=true',
+            'ros2', 'launch', str(Path(__file__).resolve().parents[1] / 'demos/office/office.launch.xml'),
+            'headless:=true', f'fleet_config_file:={fleet_config}',
+            f'trajectory_port:={trajectory_port}',
             f'server_uri:=ws://127.0.0.1:{port}/_internal',
         ], stdout=launch_log, stderr=subprocess.STDOUT, start_new_session=True) as launch:
             try:
                 yield launch, updates
             finally:
                 if launch.poll() is None:
-                    os.killpg(launch.pid, signal.SIGINT)
+                    # Ask ros2 launch to orchestrate node shutdown. Signalling
+                    # the whole process group races Gazebo plugin teardown
+                    # against ROS context shutdown.
                     try:
-                        launch.wait(timeout=15)
+                        subprocess.run([
+                            'gz', 'service', '-s', '/world/sim_world/control',
+                            '--reqtype', 'gz.msgs.WorldControl',
+                            '--reptype', 'gz.msgs.Boolean', '--timeout', '2500',
+                            '--req', 'pause: true',
+                        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=3, env=os.environ.copy())
+                    except (OSError, subprocess.SubprocessError):
+                        print('Notice: Gazebo pause request failed before validation shutdown')
+                    launch.send_signal(signal.SIGINT)
+                    try:
+                        launch.wait(timeout=25)
                     except subprocess.TimeoutExpired:
-                        os.killpg(launch.pid, signal.SIGKILL)
+                        os.killpg(launch.pid, signal.SIGTERM)
+                        try:
+                            launch.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(launch.pid, signal.SIGKILL)
+                            launch.wait(timeout=5)
                 server.should_exit = True
                 worker.join(timeout=5)
 
@@ -207,6 +227,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--log-dir', type=Path, required=True)
     parser.add_argument('--task-timeout', type=int, default=180)
+    parser.add_argument('--fleet-config', type=Path, required=True)
+    parser.add_argument('--trajectory-port', type=int, required=True)
     args = parser.parse_args()
     if args.task_timeout < 1:
         parser.error('--task-timeout must be positive')
@@ -214,7 +236,7 @@ def main():
     rclpy.init()
     node = rclpy.create_node('office_demo_validation')
     try:
-        with run_office(args.log_dir) as (launch, updates):
+        with run_office(args.log_dir, args.fleet_config, args.trajectory_port) as (launch, updates):
             probe = OfficeProbe(node, launch, updates, args.log_dir)
             probe.ready()
             for kind in TASKS:

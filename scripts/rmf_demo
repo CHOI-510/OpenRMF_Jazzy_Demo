@@ -11,6 +11,7 @@ if [[ $action == rmf_demo ]]; then
   if (($#)); then shift; fi
 fi
 export PYTHONDONTWRITEBYTECODE=1
+source "$root/scripts/office_session_lock.sh"
 
 usage() {
   cat <<'HELP'
@@ -21,8 +22,11 @@ Shared:   --workspace PATH (or RMF_WORKSPACE; default .workspace)
 setup/install_dependencies: --install-apt (opt in to sudo and APT)
 run_demo [office|clinic|hotel|airport|campus|battle-royale|triple-h]:
           --headless --domain ID --server-uri URI --show-args --overlay PATH
+          --gpu auto|intel|nvidia (run_demo only)
+          --fleet-manager-port PORT --trajectory-port PORT (Office only)
 dispatch_task office patrol|delivery: --rounds N --domain ID --overlay PATH
 validate [office]: --domain ID --overlay PATH --log-dir PATH --task-timeout SECONDS
+                 --fleet-manager-port PORT --trajectory-port PORT
 verify_assets: --installed
 HELP
 }
@@ -35,17 +39,20 @@ install_apt=false
 headless=false
 show_args=false
 installed=false
-domain=${RMF_ROS_DOMAIN_ID:-68}
+domain=${RMF_ROS_DOMAIN_ID:-142}
 rounds=1
 task_timeout=180
+fleet_manager_port=${RMF_FLEET_MANAGER_PORT:-22011}
+trajectory_port=${RMF_TRAJECTORY_PORT:-8006}
 server_uri=
 overlay=
 log_dir=
+gpu=auto
 positionals=()
 while (($#)); do
   case $1 in
     -h|--help) usage; exit 0 ;;
-    --workspace|--domain|--server-uri|--rounds|--overlay|--log-dir|--task-timeout)
+    --workspace|--domain|--server-uri|--rounds|--overlay|--log-dir|--task-timeout|--gpu|--fleet-manager-port|--trajectory-port)
       need_value "$@"
       case $1 in
         --workspace) workspace=$2 ;;
@@ -55,6 +62,9 @@ while (($#)); do
         --overlay) overlay=$2 ;;
         --log-dir) log_dir=$2 ;;
         --task-timeout) task_timeout=$2 ;;
+        --gpu) gpu=$2 ;;
+        --fleet-manager-port) fleet_manager_port=$2 ;;
+        --trajectory-port) trajectory_port=$2 ;;
       esac
       shift ;;
     --install-apt) install_apt=true ;;
@@ -71,6 +81,10 @@ case $action in
   check_environment|install_dependencies|fetch_sources|download_assets|verify_assets|build|setup|run_demo|dispatch_task|validate) ;;
   *) fail "Unknown command: $action" ;;
 esac
+[[ $gpu == auto || $gpu == intel || $gpu == nvidia ]] || fail '--gpu must be auto, intel, or nvidia'
+[[ $gpu == auto || $action == run_demo ]] || fail '--gpu is supported only by run_demo'
+[[ $action != run_demo || $headless == false || $gpu == auto ]] ||
+  fail 'GPU selection only applies to GUI rendering; omit --gpu with --headless'
 
 workspace=$(realpath -m -- "$workspace")
 source_dir="$workspace/src/rmf_demos"
@@ -91,7 +105,7 @@ python_dependencies=(
   python3-fastapi python3-flask-socketio python3-numpy python3-pydantic
   python3-pyproj python3-requests python3-uvicorn python3-wsproto python3-yaml
 )
-packages=(curl git ros-dev-tools python3-vcstool ros-jazzy-rmf-dev ros-jazzy-ros-gz "${python_dependencies[@]}")
+packages=(curl git ros-dev-tools python3-vcstool ros-jazzy-rmf-dev ros-jazzy-ros-gz ros-jazzy-rmw-cyclonedds-cpp "${python_dependencies[@]}")
 
 platform() {
   [[ -r /etc/os-release ]] || fail 'Cannot read /etc/os-release'
@@ -113,8 +127,9 @@ check_environment() {
   version=$(gz sim --versions)
   grep -Eq '^8\.' <<< "$version" || fail "Expected Gazebo Harmonic (gz-sim 8), found: $version"
   ros2 pkg prefix ros_gz_bridge >/dev/null
+  ros2 pkg prefix rmw_cyclonedds_cpp >/dev/null
   printf 'PASS: Ubuntu %s, ROS %s, gz-sim %s and system Python imports\n' "$VERSION_ID" "$ROS_DISTRO" "$version"
-  dpkg-query -W -f='${Package} ${Version}\n' ros-jazzy-rmf-dev ros-jazzy-ros-gz-bridge "${python_dependencies[@]}"
+  dpkg-query -W -f='${Package} ${Version}\n' ros-jazzy-rmf-dev ros-jazzy-ros-gz-bridge ros-jazzy-rmw-cyclonedds-cpp "${python_dependencies[@]}"
 }
 
 install_dependencies() {
@@ -238,14 +253,51 @@ runtime() {
   [[ $domain =~ ^(0|[1-9][0-9]{0,2})$ && $domain -le 232 ]] || fail 'ROS domain must be 0–232'
   export ROS_DOMAIN_ID=$domain
   export ROS_AUTOMATIC_DISCOVERY_RANGE=${RMF_DISCOVERY_RANGE:-LOCALHOST}
-  export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+  export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
   export GZ_PARTITION=${RMF_GZ_PARTITION:-rmf-office-poc-$domain}
   use_overlay
 }
 
 runtime_directory() {
-  mkdir -p -- "$output/runtime-$domain"
-  cd -- "$output/runtime-$domain"
+  local session
+  session=$(date -u +%Y%m%dT%H%M%SZ)-$$
+  mkdir -p -- "$output/runtime-$domain/sessions/$session"
+  cd -- "$output/runtime-$domain/sessions/$session"
+}
+
+prepare_fleet_config() {
+  [[ $fleet_manager_port =~ ^[0-9]+$ && $fleet_manager_port -ge 1024 && $fleet_manager_port -le 65535 ]] ||
+    fail 'Fleet Manager port must be 1024–65535'
+  [[ $trajectory_port =~ ^[0-9]+$ && $trajectory_port -ge 1024 && $trajectory_port -le 65535 ]] ||
+    fail 'Trajectory server port must be 1024–65535'
+  local source_config="$overlay/rmf_demos/share/rmf_demos/config/office/tinyRobot_config.yaml"
+  [[ -r $source_config ]] || source_config="$(ros2 pkg prefix --share rmf_demos)/config/office/tinyRobot_config.yaml"
+  local target_config="$PWD/tinyRobot_config.yaml"
+  /usr/bin/python3 "$root/scripts/configure_office_fleet.py" \
+    "$source_config" "$target_config" "$fleet_manager_port"
+  printf '%s\n' "$target_config"
+}
+
+guard_office_session() {
+  acquire_office_session_lock "$output" "$domain" || exit 1
+  local port label listener clock_probe
+  for port in "$fleet_manager_port" "$trajectory_port"; do
+    if [[ $port == "$fleet_manager_port" ]]; then label='Office Fleet Manager'; else label='RMF trajectory server'; fi
+    listener=$(ss -H -ltn "sport = :$port" 2>/dev/null || true)
+    [[ -z $listener ]] || fail "$label port $port is already listening. This project will not stop it; identify its owner and stop only that exact session before retrying."
+  done
+  if [[ $RMW_IMPLEMENTATION == rmw_cyclonedds_cpp && -z ${CYCLONEDDS_URI:-} ]]; then
+    export CYCLONEDDS_URI="file://$root/config/cyclonedds-office.xml"
+  fi
+  clock_probe="$output/clock-preflight-$domain-$$.log"
+  if ! timeout 7 ros2 topic info /clock --verbose >"$clock_probe" 2>&1; then
+    if ! grep -Fq "Unknown topic '/clock'" "$clock_probe"; then
+      fail "Could not inspect /clock on ROS domain $domain (see $clock_probe). Refusing to start without confirming the clock owner."
+    fi
+  fi
+  if grep -Eq 'Publisher count: [1-9]' "$clock_probe"; then
+    fail "ROS domain $domain already has a /clock publisher. Do not start a second simulation; inspect $clock_probe and stop only its owning project session."
+  fi
 }
 
 platform
@@ -266,13 +318,42 @@ case $action in
     ;;
   run_demo)
     runtime
+    case $gpu in
+      auto) printf 'GPU profile: auto (use the current system OpenGL selection)\n' ;;
+      intel)
+        unset __NV_PRIME_RENDER_OFFLOAD __GLX_VENDOR_LIBRARY_NAME __VK_LAYER_NV_optimus DRI_PRIME
+        command -v glxinfo >/dev/null || fail 'Intel renderer check requires glxinfo (Ubuntu package: mesa-utils); use --gpu auto if no explicit renderer check is needed'
+        renderer=$(glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p' | head -n 1)
+        [[ $renderer == *Intel* ]] || fail "Intel GLX check failed (renderer: ${renderer:-unavailable}); check prime-select query and use --gpu auto if Intel is not available"
+        printf 'GPU profile: Intel renderer (%s)\n' "$renderer"
+        ;;
+      nvidia)
+        command -v nvidia-smi >/dev/null || fail 'NVIDIA profile requested, but nvidia-smi is unavailable; use --gpu auto or install a supported NVIDIA driver'
+        command -v glxinfo >/dev/null || fail 'NVIDIA PRIME check requires glxinfo (Ubuntu package: mesa-utils); use --gpu auto if PRIME offload is not needed'
+        export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia
+        renderer=$(glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p' | head -n 1)
+        [[ $renderer == *NVIDIA* ]] || fail "NVIDIA PRIME OpenGL check failed (renderer: ${renderer:-unavailable}); check prime-select query and xrandr --listproviders, or use --gpu auto"
+        printf 'GPU profile: NVIDIA PRIME Render Offload (%s)\n' "$renderer"
+        ;;
+    esac
     launch=$(demo_launch)
-    if "$show_args"; then exec ros2 launch rmf_demos_gz "$launch" --show-args; fi
+    launch_target=()
+    if [[ $demo == office ]]; then launch_target=("$root/demos/office/office.launch.xml"); else launch_target=(rmf_demos_gz "$launch"); fi
+    if "$show_args"; then exec ros2 launch "${launch_target[@]}" --show-args; fi
     if [[ $demo == office ]]; then installed=true; verify_assets; fi
     launch_args=("headless:=$headless")
     if [[ -n $server_uri ]]; then launch_args+=("server_uri:=$server_uri"); fi
     runtime_directory
-    exec ros2 launch rmf_demos_gz "$launch" "${launch_args[@]}"
+    if [[ $demo == office ]]; then
+      fleet_config=$(prepare_fleet_config)
+      launch_args+=("fleet_config_file:=$fleet_config" "trajectory_port:=$trajectory_port")
+    fi
+    # The lock stays held until ros2 launch exits.
+    guard_office_session
+    printf 'Office session state: %s\nROS_DOMAIN_ID=%s GZ_PARTITION=%s RMW=%s\n' "$PWD" "$domain" "$GZ_PARTITION" "$RMW_IMPLEMENTATION"
+    [[ -z ${CYCLONEDDS_URI:-} ]] || printf 'CYCLONEDDS_URI=%s\n' "$CYCLONEDDS_URI"
+    exec /usr/bin/python3 "$root/scripts/launch_supervisor.py" \
+      ros2 launch "${launch_target[@]}" "${launch_args[@]}"
     ;;
   dispatch_task)
     [[ $demo == office ]] || fail 'Task presets are available for Office'
@@ -290,7 +371,11 @@ case $action in
     if [[ -z $log_dir ]]; then log_dir=$(mktemp -d "$output/validation.XXXXXX"); fi
     log_dir=$(realpath -m -- "$log_dir")
     runtime_directory
+    fleet_config=$(prepare_fleet_config)
+    guard_office_session
     printf 'Validation evidence: %s\n' "$log_dir"
-    exec /usr/bin/python3 -u "$root/scripts/office_probe.py" --log-dir "$log_dir" --task-timeout "$task_timeout"
+    exec /usr/bin/python3 -u "$root/scripts/office_probe.py" --log-dir "$log_dir" \
+      --task-timeout "$task_timeout" --fleet-config "$fleet_config" \
+      --trajectory-port "$trajectory_port"
     ;;
 esac

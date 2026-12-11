@@ -13,8 +13,8 @@
 ```bash
 source /opt/ros/jazzy/setup.bash
 source .workspace/.openrmf-demo/install/local_setup.bash
-export ROS_DOMAIN_ID=68 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp GZ_PARTITION=rmf-office-poc-68
+export ROS_DOMAIN_ID=142 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp GZ_PARTITION=rmf-office-poc-142
 ros2 launch rmf_demos_gz office.launch.xml --show-args
 ```
 

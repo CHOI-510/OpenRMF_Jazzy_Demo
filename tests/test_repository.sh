@@ -5,14 +5,30 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 bash -n scripts/rmf_demo
 for script in scripts/*.sh; do
   bash -n "$script"
+  if [[ $script == scripts/rmf_web_dashboard_entrypoint.sh || $script == scripts/office_session_lock.sh ]]; then continue; fi
   "$script" --help >/dev/null
 done
+tests/test_dashboard_config.sh
+tests/test_runtime_guards.sh
+python3 tests/test_launch_supervisor.py
 if scripts/rmf_demo --invalid >/dev/null 2>&1; then
   printf 'Invalid command should fail\n' >&2
   exit 1
 fi
 if scripts/rmf_demo setup --workspace >/dev/null 2>&1; then
   printf 'Missing option value should fail\n' >&2
+  exit 1
+fi
+if scripts/rmf_demo run_demo office --gpu unsupported >/dev/null 2>&1; then
+  printf 'Unsupported GPU profile should fail\n' >&2
+  exit 1
+fi
+if scripts/rmf_demo setup --gpu intel >/dev/null 2>&1; then
+  printf 'GPU selection should be restricted to run_demo\n' >&2
+  exit 1
+fi
+if scripts/rmf_demo run_demo office --headless --gpu nvidia >/dev/null 2>&1; then
+  printf 'GPU selection should not affect headless execution\n' >&2
   exit 1
 fi
 if rg -n '/home/[^/]+/|jeong-xps|eunjeong' scripts config dependencies.repos; then
